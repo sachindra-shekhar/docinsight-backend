@@ -10,6 +10,7 @@ from core.exceptions import NotFoundError, ValidationError
 from services.document_srv import DocumentService
 from services.export_srv import ExportService
 from services.ingestion_srv import IngestionService
+from services.summary_srv import SummaryService
 
 
 router = APIRouter()
@@ -20,6 +21,7 @@ _ALLOWED_ARTIFACTS = {"invoice.json", "tables.csv", "summary.json", "page_text.z
 documents = DocumentService()
 ingestion = IngestionService()
 exports = ExportService()
+summaries = SummaryService()
 
 
 @router.get("/health", tags=["Health"])
@@ -30,7 +32,7 @@ def health() -> dict:
 @router.post("/documents", tags=["Ingestion"], status_code=201, dependencies=[BearerAuthDep])
 async def upload_document(
     file: UploadFile = File(...),
-    tenantId: str | None = Form(None),
+    tenantId: str = TenantIdDep #| None = Form(None),
 ) -> dict:
     tenant_id = tenantId or "default"
 
@@ -154,6 +156,46 @@ def download_export(
         page_number=pageNumber,
         prefer_signed_url=True,
     )
+
+    if result["downloadType"] == "url":
+        return RedirectResponse(url=result["url"], status_code=302)
+
+    content: bytes = result["content"]
+    return Response(content=content, media_type=result["contentType"])
+
+
+@router.post("/exports/summary", tags=["Summaries"], status_code=202, dependencies=[BearerAuthDep])
+def create_summary_job(
+    body: dict[str, Any] = Body(...),
+    tenant_id: str = TenantIdDep,
+) -> dict:
+    document_ids = body.get("documentIds")
+    if not isinstance(document_ids, list):
+        raise ValidationError("documentIds must be an array")
+
+    style = body.get("style")
+    destination = body.get("destination")
+
+    return summaries.create_summary_job(
+        tenant_id=tenant_id,
+        document_ids=[str(d) for d in document_ids],
+        style=str(style) if style is not None else None,
+        destination=destination if isinstance(destination, dict) else None,
+    )
+
+
+@router.get("/exports/summary/{summaryJobId}", tags=["Summaries"], dependencies=[BearerAuthDep])
+def get_summary_job(summaryJobId: str) -> dict:
+    return summaries.get_summary_job(summary_job_id=summaryJobId)
+
+
+@router.get(
+    "/exports/summary/{summaryJobId}/download",
+    tags=["Summaries"],
+    dependencies=[BearerAuthDep],
+)
+def download_summary(summaryJobId: str) -> Response:
+    result = summaries.download_summary(summary_job_id=summaryJobId, prefer_signed_url=True)
 
     if result["downloadType"] == "url":
         return RedirectResponse(url=result["url"], status_code=302)
