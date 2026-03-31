@@ -36,3 +36,7 @@ def new_document_id() -> str:
 def new_process_job_id() -> str:
 	return f"proc_{new_ulid()}"
 
+
+def new_export_job_id() -> str:
+	return f"exp_{new_ulid()}"
+

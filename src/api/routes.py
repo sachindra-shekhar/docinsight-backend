@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, File, Form, UploadFile
+from fastapi import APIRouter, Body, File, Form, Query, UploadFile
 from fastapi.responses import RedirectResponse, Response
 
 from api.deps import BearerAuthDep, TenantIdDep
-from core.exceptions import NotFoundError
+from core.exceptions import NotFoundError, ValidationError
 from services.document_srv import DocumentService
+from services.export_srv import ExportService
 from services.ingestion_srv import IngestionService
 
 
@@ -18,6 +19,7 @@ _ALLOWED_ARTIFACTS = {"invoice.json", "tables.csv", "summary.json", "page_text.z
 
 documents = DocumentService()
 ingestion = IngestionService()
+exports = ExportService()
 
 
 @router.get("/health", tags=["Health"])
@@ -103,6 +105,57 @@ def download_artifact(
 
     if result["downloadType"] == "url":
         # Spec allows redirect to signed URL.
+        return RedirectResponse(url=result["url"], status_code=302)
+
+    content: bytes = result["content"]
+    return Response(content=content, media_type=result["contentType"])
+
+
+@router.post("/exports", tags=["Exports"], status_code=202, dependencies=[BearerAuthDep])
+def create_export_job(
+    body: dict[str, Any] = Body(...),
+    tenant_id: str = TenantIdDep,
+) -> dict:
+    fmt = body.get("format")
+    document_ids = body.get("documentIds")
+    if not isinstance(document_ids, list):
+        # Prevent treating a string as an iterable of characters.
+        raise ValidationError("documentIds must be an array")
+    pages = body.get("pages")
+    mapping_profile_id = body.get("mappingProfileId")
+    options = body.get("options")
+
+    return exports.create_export_job(
+        tenant_id=tenant_id,
+        format=str(fmt) if fmt is not None else "",
+        document_ids=[str(d) for d in document_ids],
+        pages=pages if isinstance(pages, list) else None,
+        mapping_profile_id=mapping_profile_id,
+        options=options if isinstance(options, dict) else None,
+    )
+
+
+@router.get("/exports/{exportJobId}", tags=["Exports"], dependencies=[BearerAuthDep])
+def get_export_job(exportJobId: str) -> dict:
+    return exports.get_export_job(export_job_id=exportJobId)
+
+
+@router.get("/exports/{exportJobId}/download", tags=["Exports"], dependencies=[BearerAuthDep])
+def download_export(
+    exportJobId: str,
+    downloadType: str = Query("BUNDLE"),
+    documentId: str | None = Query(default=None),
+    pageNumber: int | None = Query(default=None),
+) -> Response:
+    result = exports.download_export(
+        export_job_id=exportJobId,
+        download_type=downloadType,
+        document_id=documentId,
+        page_number=pageNumber,
+        prefer_signed_url=True,
+    )
+
+    if result["downloadType"] == "url":
         return RedirectResponse(url=result["url"], status_code=302)
 
     content: bytes = result["content"]

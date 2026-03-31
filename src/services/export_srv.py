@@ -1,11 +1,21 @@
 from __future__ import annotations
 import csv
+import io
 import json
 import math
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 import argparse
+
+from core.config import Settings, get_settings
+from core.exceptions import ConflictError, NotFoundError, ServiceError, UnprocessableError, ValidationError
+from services.csv_exporter import CsvExporter, CsvExportOptions, pages_from_source_json
+from services.document_srv import DocumentService
+from services.xlsx_exporter import XlsxExporter
+from utils.id_generator import new_export_job_id
+from utils.storage import AzureBlobStorage, LocalFileStorage, Storage, utc_now_iso
 
 Point = Tuple[float, float]
 
@@ -408,118 +418,335 @@ def export_invoice_pages_to_csv(
     -------
     Path to the written CSV.
     """
-    pages_data = _load_json_pages(pages)
-    output_path = Path(output_csv_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # Delegates to the reusable exporter implementation.
+    exporter = CsvExporter()
+    options = CsvExportOptions(
+        deg_tol=deg_tol,
+        group_bin=group_bin_px,
+        normalize_offsets=normalize_offsets,
+        separate_sections=separate_sections,
+    )
+    return exporter.export_to_path(pages, output_csv_path, options=options)
 
-    all_classified: List[ClassifiedBlock] = []
 
-    # Estimate a sane "text grid" from the input coordinates. Using span offsets
-    # (document text indices) for columns tends to explode widths and misalign rows.
-    char_width_samples: List[float] = []
+def _get_storage(settings: Settings) -> Storage:
+    mode = (settings.storage_mode or "").lower()
+    if mode == "local" or not settings.azure_storage_connection_string:
+        return LocalFileStorage(settings.local_storage_root)
+    return AzureBlobStorage(settings.azure_storage_connection_string, settings.azure_storage_container)
 
-    for page in pages_data:
-        angle_deg = _get_page_angle_degrees(page)
-        angle_rad = math.radians(-angle_deg)  # rotate back to 0 degrees
 
-        size = _get_page_size(page)
-        if size:
-            w, h = size
-            center = (w / 2.0, h / 2.0)
-        else:
-            center = (0.0, 0.0)
+def _doc_meta_blob(tenant_id: str, document_id: str) -> str:
+    return f"{tenant_id}/{document_id}/document.json"
 
-        blocks = _extract_blocks_from_page(page)
-        for b in blocks:
-            rotated = _rotate_polygon(b.polygon, angle_rad, center)
-            x0, y0, x1, y1 = _bbox(rotated)
-            orientation = _classify_orientation(rotated, deg_tol=deg_tol)
-            col_offset = b.spans[0].offset if b.spans else 0
 
-            text_len = len(b.content.strip())
-            bw = max(0.0, x1 - x0)
-            if text_len >= 5 and bw > 0:
-                # Keep in a reasonable range; helps avoid outliers.
-                cw = bw / float(text_len)
-                if 0 < cw < 2:
-                    char_width_samples.append(cw)
+def _invoice_artifact_blob(tenant_id: str, document_id: str) -> str:
+    return f"{tenant_id}/{document_id}/artifacts/invoice.json"
 
-            all_classified.append(
-                ClassifiedBlock(
-                    block=b,
-                    orientation=orientation,
-                    x_left=x0,
-                    y_top=y0,
-                    x_mid=(x0 + x1) / 2.0,
-                    y_mid=(y0 + y1) / 2.0,
-                    bbox_w=max(0.0, x1 - x0),
-                    bbox_h=max(0.0, y1 - y0),
-                    col_offset=col_offset,
-                )
+
+def _export_job_blob(export_job_id: str) -> str:
+    return f"exports/{export_job_id}.json"
+
+
+def _export_manifest_blob(export_job_id: str) -> str:
+    return f"exports/{export_job_id}/manifest.json"
+
+
+def _export_bundle_blob(export_job_id: str) -> str:
+    return f"exports/{export_job_id}/bundle.zip"
+
+
+def _export_page_blob(export_job_id: str, document_id: str, page_number: int) -> str:
+    return f"exports/{export_job_id}/pages/{document_id}/page_{page_number}.csv"
+
+
+def _download_url(export_job_id: str, *, download_type: str, document_id: str | None = None, page_number: int | None = None) -> str:
+    base = f"/exports/{export_job_id}/download?downloadType={download_type}"
+    if download_type == "PAGE":
+        if not document_id or not page_number:
+            return base
+        return f"{base}&documentId={document_id}&pageNumber={page_number}"
+    return base
+
+
+class ExportService:
+    """Implements export job creation/status/download for multiple formats.
+
+    Currently supports format=CSV.
+    """
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        storage: Storage | None = None,
+        documents: DocumentService | None = None,
+    ) -> None:
+        self._settings = settings or get_settings()
+        self._storage = storage or _get_storage(self._settings)
+        self._documents = documents or DocumentService(self._settings, storage=self._storage)
+
+    def create_export_job(
+        self,
+        *,
+        tenant_id: str,
+        format: str,
+        document_ids: Sequence[str],
+        pages: Sequence[Mapping[str, Any]] | None = None,
+        mapping_profile_id: str | None = None,
+        options: Mapping[str, Any] | None = None,
+    ) -> dict:
+        if not document_ids:
+            raise ValidationError("documentIds must not be empty")
+
+        fmt = (format or "").strip().upper()
+        if not fmt:
+            raise ValidationError("format is required")
+        exporter = self._resolve_exporter(fmt)
+
+        # Validate documents are INGESTED.
+        for doc_id in document_ids:
+            try:
+                meta = self._documents.get_document(tenant_id=tenant_id, document_id=doc_id)
+            except NotFoundError as exc:
+                raise UnprocessableError(f"Invalid documentId: {doc_id}") from exc
+            if meta.get("status") != "INGESTED":
+                raise ConflictError(f"Document not ingested: {doc_id}")
+            if not self._storage.exists(blob_name=_invoice_artifact_blob(tenant_id, doc_id)):
+                raise ConflictError(f"Missing invoice.json artifact for: {doc_id}")
+
+        export_job_id = new_export_job_id()
+        job: dict[str, Any] = {
+            "exportJobId": export_job_id,
+            "status": "RUNNING",
+            "createdAt": utc_now_iso(),
+            "format": fmt,
+            "documentIds": list(document_ids),
+        }
+        if mapping_profile_id:
+            job["mappingProfileId"] = mapping_profile_id
+
+        self._store_job(job)
+
+        try:
+            selected_pages = self._normalize_page_selection(pages)
+            page_results: list[dict[str, Any]] = []
+
+            for doc_id in document_ids:
+                invoice = self._load_invoice_json(tenant_id=tenant_id, document_id=doc_id)
+                doc_pages = pages_from_source_json(invoice)
+
+                if selected_pages.get(doc_id):
+                    page_numbers = sorted(selected_pages[doc_id])
+                else:
+                    page_numbers = [int(p.get("pageNumber", i + 1)) for i, p in enumerate(doc_pages)]
+
+                by_number: dict[int, Mapping[str, Any]] = {}
+                for i, p in enumerate(doc_pages):
+                    n = p.get("pageNumber")
+                    if isinstance(n, int) and n > 0:
+                        by_number[n] = p
+                    else:
+                        by_number[i + 1] = p
+
+                for page_number in page_numbers:
+                    page = by_number.get(int(page_number))
+                    if page is None:
+                        raise UnprocessableError(f"Invalid pageNumber {page_number} for document {doc_id}")
+
+                    csv_bytes = exporter.export([page], options=options)
+                    self._storage.upload_bytes(
+                        blob_name=_export_page_blob(export_job_id, doc_id, int(page_number)),
+                        data=csv_bytes,
+                        content_type="text/csv",
+                        overwrite=True,
+                    )
+
+                    page_results.append(
+                        {
+                            "page": {"documentId": doc_id, "pageNumber": int(page_number)},
+                            "status": "COMPLETED",
+                            "output": {
+                                "fileName": f"{doc_id}_page_{int(page_number)}.csv",
+                                "contentType": "text/csv",
+                                "url": _download_url(
+                                    export_job_id,
+                                    download_type="PAGE",
+                                    document_id=doc_id,
+                                    page_number=int(page_number),
+                                ),
+                            },
+                        }
+                    )
+
+            bundle_bytes = self._build_bundle_zip(export_job_id, page_results)
+            self._storage.upload_bytes(
+                blob_name=_export_bundle_blob(export_job_id),
+                data=bundle_bytes,
+                content_type="application/zip",
+                overwrite=True,
             )
 
-    # Column step: ~4 characters wide tends to give stable, not-too-wide CSVs.
-    median_char_w = _median_positive(char_width_samples)
-    if median_char_w is None:
-        median_char_w = 0.05
-    col_step = max(median_char_w * 4.0, 1e-6)
+            manifest_payload = {
+                "exportJobId": export_job_id,
+                "format": fmt,
+                "createdAt": job["createdAt"],
+                "pageResults": page_results,
+                "bundle": {
+                    "fileName": f"{export_job_id}.zip",
+                    "contentType": "application/zip",
+                    "url": _download_url(export_job_id, download_type="BUNDLE"),
+                },
+            }
+            self._storage.upload_bytes(
+                blob_name=_export_manifest_blob(export_job_id),
+                data=json.dumps(manifest_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+                content_type="application/json",
+                overwrite=True,
+            )
 
-    # Global base column so "normalize_offsets" keeps alignment across all rows
-    # while trimming consistent left margin.
-    global_min_col = 0
-    if normalize_offsets and all_classified:
-        global_min_col = min(int(max(0.0, c.x_left) / col_step) for c in all_classified)
+            job["status"] = "COMPLETED"
+            job["completedAt"] = utc_now_iso()
+            job["pageResults"] = page_results
+            job["manifest"] = {
+                "contentType": "application/json",
+                "url": _download_url(export_job_id, download_type="MANIFEST"),
+            }
+            job["bundle"] = {
+                "fileName": f"{export_job_id}.zip",
+                "contentType": "application/zip",
+                "url": _download_url(export_job_id, download_type="BUNDLE"),
+            }
+            self._store_job(job)
+            return job
+        except ServiceError:
+            job["status"] = "FAILED"
+            job["completedAt"] = utc_now_iso()
+            self._store_job(job)
+            raise
+        except Exception as exc:
+            job["status"] = "FAILED"
+            job["completedAt"] = utc_now_iso()
+            job["error"] = {"code": "export_failed", "message": str(exc)}
+            self._store_job(job)
+            raise ServiceError("Export failed", status_code=500, details={"error": str(exc)}) from exc
 
-    # Group into visual rows primarily by y, keeping vertical blocks separate.
-    non_vertical = [c for c in all_classified if c.orientation != "vertical"]
-    vertical = [c for c in all_classified if c.orientation == "vertical"]
+    def get_export_job(self, *, export_job_id: str) -> dict:
+        raw = self._storage.download_bytes(blob_name=_export_job_blob(export_job_id))
+        return json.loads(raw.decode("utf-8"))
 
-    typical_h = _median_positive(c.bbox_h for c in non_vertical)
-    tuned_row_tol = max((typical_h or 0.0) * 0.60, 1e-6)
-    row_tol = group_bin_px
-    if row_tol <= 0 or row_tol > tuned_row_tol * 10:
-        row_tol = tuned_row_tol
+    def download_export(
+        self,
+        *,
+        export_job_id: str,
+        download_type: str = "BUNDLE",
+        document_id: str | None = None,
+        page_number: int | None = None,
+        prefer_signed_url: bool = True,
+    ) -> dict:
+        job = self.get_export_job(export_job_id=export_job_id)
+        if job.get("status") != "COMPLETED":
+            raise ConflictError("Export not completed")
 
-    groups_rows = _group_by_axis_tolerance(non_vertical, axis="y", tol=row_tol)
-    groups_v = _group_blocks(vertical, "vertical", bin_size=group_bin_px)
+        dtype = (download_type or "BUNDLE").strip().upper()
+        if dtype == "MANIFEST":
+            blob_name = _export_manifest_blob(export_job_id)
+            file_name = "manifest.json"
+            content_type = "application/json"
+        elif dtype == "PAGE":
+            if not document_id or not page_number:
+                raise ValidationError("documentId and pageNumber are required when downloadType=PAGE")
+            blob_name = _export_page_blob(export_job_id, document_id, int(page_number))
+            file_name = f"{document_id}_page_{int(page_number)}.csv"
+            content_type = "text/csv"
+        else:
+            blob_name = _export_bundle_blob(export_job_id)
+            file_name = f"{export_job_id}.zip"
+            content_type = "application/zip"
 
-    rows: List[List[str]] = []
+        url = self._storage.get_download_url(blob_name=blob_name) if prefer_signed_url else None
+        if url:
+            return {
+                "downloadType": "url",
+                "url": url,
+                "contentType": content_type,
+                "fileName": file_name,
+            }
 
-    prev_row_y: Optional[float] = None
-    section_gap = max((typical_h or 0.0) * 3.0, row_tol * 3.0)
+        content = self._storage.download_bytes(blob_name=blob_name)
+        return {
+            "downloadType": "bytes",
+            "content": content,
+            "contentType": content_type,
+            "fileName": file_name,
+        }
 
-    for g in groups_rows:
-        # If there's a large vertical gap, insert a blank row to separate sections
-        # (e.g., header vs table vs footer).
-        if separate_sections and prev_row_y is not None and g:
-            y = float(g[0].y_mid)
-            if abs(y - prev_row_y) > section_gap and rows:
-                rows.append([])
-            prev_row_y = y
-        elif g:
-            prev_row_y = float(g[0].y_mid)
+    def _store_job(self, job: Mapping[str, Any]) -> None:
+        self._storage.upload_bytes(
+            blob_name=_export_job_blob(str(job["exportJobId"])),
+            data=json.dumps(dict(job), ensure_ascii=False, indent=2).encode("utf-8"),
+            content_type="application/json",
+            overwrite=True,
+        )
 
-        r = _row_from_group(g, col_step, col_base=global_min_col)
-        if r:
-            rows.append(r)
+    def _load_invoice_json(self, *, tenant_id: str, document_id: str) -> Mapping[str, Any]:
+        raw = self._storage.download_bytes(blob_name=_invoice_artifact_blob(tenant_id, document_id))
+        return json.loads(raw.decode("utf-8"))
 
-    if separate_sections and rows and groups_v:
-        rows.append([])
+    def _normalize_page_selection(self, pages: Sequence[Mapping[str, Any]] | None) -> dict[str, set[int]]:
+        selected: dict[str, set[int]] = {}
+        if not pages:
+            return selected
 
-    for g in groups_v:
-        r = _row_from_group(g, col_step, col_base=global_min_col)
-        if r:
-            rows.append(r)
+        for p in pages:
+            doc_id = p.get("documentId")
+            page_number = p.get("pageNumber")
+            if not isinstance(doc_id, str) or not doc_id.strip():
+                raise ValidationError("pages[].documentId must be a string")
+            if not isinstance(page_number, int) or page_number < 1:
+                raise ValidationError("pages[].pageNumber must be an integer >= 1")
+            selected.setdefault(doc_id, set()).add(int(page_number))
 
-    with open(output_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f, delimiter=",", quoting=csv.QUOTE_MINIMAL)
-        for r in rows:
-            writer.writerow(r)
+        return selected
 
-    return output_path
+    def _resolve_exporter(self, fmt: str):
+        if fmt == "CSV":
+            csv_exporter = CsvExporter()
+
+            class _CsvAdapter:
+                def export(self, pages: Iterable[Mapping[str, Any]], *, options: Mapping[str, Any] | None = None) -> bytes:
+                    opts = options or {}
+                    csv_opts = CsvExportOptions(
+                        deg_tol=float(opts.get("degTol", 10.0)),
+                        group_bin=float(opts.get("groupBinPx", 6.0)),
+                        normalize_offsets=not bool(opts.get("noNormalizeOffsets", False)),
+                        separate_sections=not bool(opts.get("noSeparateSections", False)),
+                    )
+                    return csv_exporter.export(pages, options=csv_opts)
+
+            return _CsvAdapter()
+
+        if fmt in {"XLSX", "EXCEL", "MS-EXCEL"}:
+            return XlsxExporter()
+
+        raise UnprocessableError(f"Unsupported export format: {fmt}")
+
+    def _build_bundle_zip(self, export_job_id: str, page_results: Sequence[Mapping[str, Any]]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for pr in page_results:
+                page = pr.get("page") or {}
+                doc_id = page.get("documentId")
+                page_number = page.get("pageNumber")
+                if not isinstance(doc_id, str) or not isinstance(page_number, int):
+                    continue
+                blob_name = _export_page_blob(export_job_id, doc_id, int(page_number))
+                content = self._storage.download_bytes(blob_name=blob_name)
+                zf.writestr(f"{doc_id}_page_{int(page_number)}.csv", content)
+        return buf.getvalue()
 
 
-__all__ = ["export_invoice_pages_to_csv"]
+__all__ = ["ExportService", "export_invoice_pages_to_csv"]
 
 
 
