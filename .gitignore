@@ -1,0 +1,23 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python cache / bytecode
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Common build/output folders
+output/
+input/
+outputs/
+out/
+dist/
+build/
+target/
+*.egg-info/
+
+# Optional: Jupyter checkpoints
+.ipynb_checkpoints/
